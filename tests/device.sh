@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run a release on a real Debian 13 system (a container with systemd), with a real WireGuard
 # tunnel to this machine. Needs Docker and root: sudo tests/device.sh build/dist/wyse-reflector
-set -euo pipefail
+set -Eeuo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 release=$(realpath "$1")
 temp=$(mktemp -d)
@@ -164,10 +164,12 @@ for _ in $(seq 20); do open_tcp "$(address $name)" 8080 && break; sleep 1; done
 [ "$(curl -s "http://$(address $name):8080/healthz")" = ok ]
 docker exec $name cmp /root/release/bin/P25Reflector /usr/local/lib/wyse-reflector/bin/P25Reflector
 probe "$(address $name)"
-docker exec $name systemctl is-active wyse-reflector-web wyse-reflector-collector wyse-p25reflector >/dev/null
+for unit in web.service collector.service apply.path tunnel.timer; do docker exec $name systemctl is-active "wyse-reflector-$unit" >/dev/null || fail "$unit is not running"; done
+for mode in p25 ysf nxdn; do docker exec $name systemctl is-active wyse-${mode}reflector >/dev/null || fail "$mode is not running"; done
 ok "a broken update is rolled back, running programs included"
 
 # Leaving 44Net takes the tunnel down completely.
+leave() {
 docker exec $name python3 -I -c '
 import sys
 sys.path.insert(0, "/usr/local/lib/wyse-reflector")
@@ -176,10 +178,20 @@ settings, errors = c.validate({**c.form_values(c.load()), "access": "local"})
 assert not errors, errors
 c.apply(settings, c.load_tunnel())'
 if docker exec $name ip link show wyse44net >/dev/null 2>&1; then fail "the tunnel is still up"; fi
-if docker exec $name ip rule | grep -q 51820; then fail "the tunnel's routes are still there"; fi
+if docker exec $name ip rule | grep -E 'lookup 44044|suppress_prefixlength'; then fail "the tunnel's routes are still there"; fi
+if docker exec $name nft list tables | grep wg-quick; then fail "WireGuard's own firewall is still there"; fi
 if docker exec $name nft list table inet wyse_reflector >/dev/null 2>&1; then fail "its firewall is still there"; fi
 probe "$(address $name)"
+}
+docker exec $name ip rule | grep -q 'lookup 44044' || fail "the tunnel does not use its own routing table"
+leave
 ok "switching 44Net off removes the tunnel, its routes and its firewall"
+tunnel ''
+for _ in $(seq 20); do ping -c1 -W1 44.128.0.10 >/dev/null 2>&1 && break; done
+probe 44.128.0.10
+docker exec $name rm /etc/wireguard/wyse44net.conf    # Without it, wg-quick cannot take the tunnel down.
+leave
+ok "also when WireGuard cannot do its part"
 
 start $name-new
 python3 "$here/e2e.py" restore "$(address $name-new)" "$temp/backup.json"

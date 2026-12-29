@@ -136,10 +136,16 @@ def where(address, requester=''):
 WHERE = {'you': 'You', 'local': 'Local network', 'internet': 'Internet'}
 
 
+def is_running(status, mode):
+    """True, False, or None when the collector has not said."""
+    unit = status['modes'].get(mode, {}).get('unit', 'unknown')
+    return None if unit == 'unknown' else unit == 'active'
+
+
 def nodes_feed(settings, status, requester):
     """Linked nodes for other dashboards, such as a Wyse hotspot's. Never gives addresses."""
     return {'updated': status['updated'], 'reflectors': [
-        {'mode': LABELS[m], 'name': settings[f'{m}_name'], 'running': status['modes'].get(m, {}).get('unit') == 'active',
+        {'mode': LABELS[m], 'name': settings[f'{m}_name'], 'running': is_running(status, m),
          'nodes': [{'callsign': n['callsign'], 'where': where(n['address'], requester)}
                    for n in status['modes'].get(m, {}).get('linked', [])]}
         for m in conf.enabled(settings)]}
@@ -238,7 +244,12 @@ def clock(stamp, form='%H:%M:%S'):
 
 # -- dashboard -------------------------------------------------------------------------------
 
+STATES = {True: ('Running', 'good'), False: ('Not running', 'failed'), None: ('Unknown', 'muted')}
+
+
 def tunnel_state(status, now):
+    if 'tunnel' not in status:
+        return 'Unknown', 'muted'
     seen = (status.get('tunnel') or {}).get('handshake') or 0
     if seen and now - seen < 240:
         return 'Connected', 'good'
@@ -253,6 +264,7 @@ def number_text(settings, mode):
 def lcd(settings, status, system):
     modes = conf.enabled(settings)
     count = sum(len(status['modes'].get(m, {}).get('linked', [])) for m in modes)
+    linked = f'{count} {"NODE" if count == 1 else "NODES"} LINKED' if status['modes'] else 'WAITING FOR DATA'
     lamps = ''.join(f'<span class="lamp{" on" if status["modes"].get(m, {}).get("active") else ""}">{LABELS[m]}</span>' for m in modes)
 
     def gauge(label, value, detail, percent):
@@ -272,7 +284,7 @@ def lcd(settings, status, system):
                   + f'<div class="gauge temp"><strong>{heat}</strong><span>up {up}</span></div></div>')
     info = ' · '.join([settings['callsign']] + [number_text(settings, m) if m == 'ysf' else f'{LABELS[m]} {number_text(settings, m)}' for m in modes])
     return (f'<section class="lcd" aria-label="Reflector"><div class="lcdtop"><span class="info">{esc(info)}</span><span class="lamps">{lamps}</span></div>'
-            f'<div class="title">{esc(settings["title"])}</div><div class="count">{count} {"NODE" if count == 1 else "NODES"} LINKED</div>{gauges}</section>')
+            f'<div class="title">{esc(settings["title"])}</div><div class="count">{linked}</div>{gauges}</section>')
 
 
 def on_air(settings, status, now):
@@ -283,10 +295,10 @@ def on_air(settings, status, now):
                        + step(LABELS[c['mode']], settings[c['mode'] + '_name'], c['target']) + '</div>' for c in active)
         state = f'{max(0, int(now - max(c["started"] for c in active)))} s'
     else:
-        rows, state = '<div class="steps">', 'Quiet'
+        rows, state = '<div class="steps">', 'Quiet' if status['modes'] else 'Unknown'
         for m in modes:
-            running = status['modes'].get(m, {}).get('unit') == 'active'
-            rows += step(LABELS[m], settings[f'{m}_name'], number_text(settings, m) if running else 'Not running')
+            running = is_running(status, m)
+            rows += step(LABELS[m], settings[f'{m}_name'], number_text(settings, m) if running else STATES[running][0])
         rows += '</div>'
     return f'<section class="panel air{" live" if active else ""}"><div class="head"><h2>On Air</h2><span>{state}</span></div>{rows}</section>'
 
@@ -297,7 +309,7 @@ def history(status):
         lost = '<small>signal lost</small>' if c.get('result') == 'lost' else ''
         rows += (f'<tr><th scope="row">{esc(c["station"])}</th><td>{tag(c["mode"])}</td><td>{esc(c["target"])}</td><td>{esc(c["node"])}</td>'
                  f'<td>{esc(c["seconds"])} s{lost}</td><td>{clock(c["started"])}<small>{clock(c["started"], "%b %d")}</small></td></tr>')
-    rows = rows or '<tr><td colspan="6" class="empty">Nobody has talked yet.</td></tr>'
+    rows = rows or '<tr><td colspan="6" class="empty">' + ('Nobody has talked yet.' if status['modes'] else 'Waiting for data.') + '</td></tr>'
     heads = ''.join(f'<th scope="col">{h}</th>' for h in ('Station', 'Mode', 'Target', 'Node', 'Duration', 'Time'))
     return ('<section class="panel"><h2>Recent Activity</h2><div class="table" tabindex="0" role="region" aria-label="Recent activity">'
             f'<table><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table></div></section>')
@@ -308,7 +320,7 @@ def side(settings, status, requester, public, now):
     for g, m in zip(nodes_feed(settings, status, requester)['reflectors'], conf.enabled(settings)):
         rows = ''.join(row(n['callsign'], f'<small>{WHERE.get(n["where"], "")}</small>') for n in g['nodes'][:NODES_SHOWN])
         more = f'<p class="hint">and {len(g["nodes"]) - NODES_SHOWN} more</p>' if len(g['nodes']) > NODES_SHOWN else ''
-        state = f'{len(g["nodes"])} linked' if g['running'] else 'Not running'
+        state = f'{len(g["nodes"])} linked' if g['running'] else STATES[g['running']][0]
         groups += f'<div class="nodes"><div class="head"><h3>{tag(m)} {esc(g["name"])}</h3><span>{state}</span></div>{rows}{more}</div>'
     body = f'<section class="panel nodespanel"><h2>Connected Nodes</h2>{groups}</section>'
     host = public_address(settings)
@@ -317,8 +329,8 @@ def side(settings, status, requester, public, now):
         return body + f'<section class="panel"><h2>How to connect</h2>{connect}</section>'
     services = ''
     for m in conf.enabled(settings):
-        unit = status['modes'].get(m, {}).get('unit', 'unknown')
-        services += row(f'{LABELS[m]} reflector', f'<span class="{"good" if unit == "active" else "failed"}">{"Running" if unit == "active" else "Not running"}</span>')
+        words, color = STATES[is_running(status, m)]
+        services += row(f'{LABELS[m]} reflector', f'<span class="{color}">{words}</span>')
     if settings['access'] == '44net':
         words, color = tunnel_state(status, now)
         services += row('44Net tunnel', f'<span class="{color}">{words}</span>')
@@ -639,31 +651,34 @@ class Sessions:
         return read_text(PASSWORD_FILE)
 
     def check(self, client, password):
+        """(problem, the password hash this sign-in was checked against)"""
         now = time.monotonic()
         with self.lock:
             count, last = self.failures.get(client, (0, 0))
             if count >= 5 and now - last < 60:
-                return 'Too many attempts. Wait a minute and try again.'
+                return 'Too many attempts. Wait a minute and try again.', ''
             self.failures = {k: v for k, v in self.failures.items() if now - v[1] < 3600}
             self.failures[client] = count + 1, now
         try:
-            _, rounds, salt, digest = self.password_hash().split('$')
+            stored = self.password_hash()
+            _, rounds, salt, digest = stored.split('$')
             ok = hmac.compare_digest(hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), base64.b64decode(salt), int(rounds)), base64.b64decode(digest))
         except ValueError:
             ok = False
         if not ok:
             time.sleep(1)
-            return 'Incorrect password.'
+            return 'Incorrect password.', ''
         with self.lock:
             self.failures.pop(client, None)
-        return ''
+        return '', stored
 
-    def create(self):
+    def create(self, checked):
+        """A session that lasts while the password is still the one that was checked."""
         token, now = secrets.token_urlsafe(32), time.monotonic()
         with self.lock:
             self.tokens = {k: v for k, v in self.tokens.items() if v['expires'] > now}
             self.tokens[token] = {'csrf': secrets.token_urlsafe(24), 'expires': now + SESSION_SECONDS, 'draft': None,
-                                  'password': self.password_hash()}
+                                  'password': checked}
         return token
 
     def get(self, token):
@@ -728,8 +743,8 @@ class Handler(BaseHTTPRequestHandler):
                 return value
         return ''
 
-    def sign_in(self, location):
-        token = SESSIONS.create()
+    def sign_in(self, location, checked):
+        token = SESSIONS.create(checked)
         self.go(location, [('Set-Cookie', f'{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}')])
 
     def read_form(self):
@@ -874,8 +889,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/login':
             next_url = form.get('next') if form.get('next') in RETURN_TO + ('/setup',) else '/config'
-            problem = SESSIONS.check(self.client_address[0], form.get('password', ''))
-            self.send(login_page(self.nonce, problem, next_url), code=403) if problem else self.sign_in(next_url)
+            problem, checked = SESSIONS.check(self.client_address[0], form.get('password', ''))
+            self.send(login_page(self.nonce, problem, next_url), code=403) if problem else self.sign_in(next_url, checked)
             return
         session = SESSIONS.get(self.token())
         if not session or not hmac.compare_digest(form.get('csrf', '').encode(), session['csrf'].encode()):
@@ -895,7 +910,7 @@ class Handler(BaseHTTPRequestHandler):
             request_id = self.submit_settings(form)
             self.send(wait_page(request_id, csrf, self.nonce, 'Saving settings…', 'Settings saved', 'Settings not saved', ('/', 'Dashboard'), ('/config', 'Back to settings')))
         elif path == '/password':
-            problem = self.new_password(form)
+            problem, _ = self.new_password(form)
             if problem:
                 self.send(settings_page(Form(conf.form_values(settings)), csrf, self.nonce, settings['tunnel_address'], problem), code=400)
             else:
@@ -924,18 +939,19 @@ class Handler(BaseHTTPRequestHandler):
         """Save a password; returns what went wrong, or nothing."""
         password = form.get('password', '')
         if len(password) < 8:
-            return 'Use 8 or more characters.'
+            return 'Use 8 or more characters.', ''
         if password != form.get('repeat'):
-            return 'The passwords do not match.'
-        answer = wait_for(submit('password', hash=conf.hash_password(password), first=first))
-        return '' if answer['ok'] else answer['message']
+            return 'The passwords do not match.', ''
+        made = conf.hash_password(password)
+        answer = wait_for(submit('password', hash=made, first=first))
+        return ('', made) if answer['ok'] else (answer['message'], '')
 
     def first_password(self, form):
         if SESSIONS.password_hash():
             self.go('/setup')
             return
-        problem = self.new_password(form, first=True)
-        self.send(wizard_password(self.nonce, problem), code=400) if problem else self.sign_in('/setup')
+        problem, made = self.new_password(form, first=True)
+        self.send(wizard_password(self.nonce, problem), code=400) if problem else self.sign_in('/setup', made)
 
     def setup_change(self, step_name, form, session):
         csrf = session['csrf']

@@ -33,6 +33,7 @@ VERSION_FILE = ROOT / 'usr/local/lib/wyse-reflector/VERSION'
 INTERFACE = 'wyse44net'
 TUNNEL_UNIT = f'wg-quick@{INTERFACE}.service'
 TUNNEL_TIMER = 'wyse-reflector-tunnel.timer'
+TUNNEL_TABLE = 44044     # The tunnel's own routing table and packet mark, so its rules can be recognised.
 WEB_PORT, PUBLIC_PORT = 8080, 8081
 
 MODES = ('p25', 'ysf', 'nxdn')
@@ -286,6 +287,8 @@ def check_tunnel(tunnel):
     # Without an internet IPv6 address in the tunnel, routing IPv6 into it would only lose it.
     if not any(a.version == 6 and not a.ip.is_link_local for a in addresses):
         allowed = [n for n in allowed if n.version == 4]
+        # A link-local address is no use here, and stops the tunnel starting where IPv6 is turned off.
+        addresses = [a for a in addresses if a.version == 4]
     host, _, port = clean['endpoint'].rpartition(':')
     bare = host[1:-1] if host.startswith('[') and host.endswith(']') else host
     if not port.isdigit() or not 1 <= int(port) <= 65535 or not _host_ok(bare):
@@ -315,7 +318,7 @@ def load_tunnel():
 def render_tunnel(tunnel):
     preshared = f"PresharedKey = {tunnel['preshared_key']}\n" if tunnel['preshared_key'] else ''
     return (f"# Written by Wyse Reflector; changes here are lost.\n[Interface]\nPrivateKey = {tunnel['private_key']}\n"
-            f"Address = {', '.join(tunnel['addresses'])}\nMTU = {tunnel['mtu']}\n"
+            f"Address = {', '.join(tunnel['addresses'])}\nMTU = {tunnel['mtu']}\nFwMark = {TUNNEL_TABLE}\n"
             # The firewall goes up first; if it cannot, the tunnel does not start.
             f"PreUp = /usr/sbin/nft -f {'/' + FIREWALL.relative_to(ROOT).as_posix()}\n\n"
             f"[Peer]\nPublicKey = {tunnel['public_key']}\n{preshared}Endpoint = {tunnel['endpoint']}\n"
@@ -422,7 +425,10 @@ def write_file(path, text, mode=0o644):
 
 
 def _systemctl(run, *args, check=True):
-    result = run(['systemctl', *args], capture_output=True, text=True, timeout=90, check=False)
+    try:
+        result = run(['systemctl', *args], capture_output=True, text=True, timeout=90, check=False)
+    except subprocess.TimeoutExpired:
+        raise ConfigError(f"systemctl {' '.join(args)} took too long.") from None
     if check and result.returncode:
         raise ConfigError(f"systemctl {' '.join(args)} failed: {(result.stderr or '').strip()[-300:]}")
     return (result.stdout or '').strip()
@@ -430,6 +436,16 @@ def _systemctl(run, *args, check=True):
 
 def _active(run, unit):
     return _systemctl(run, 'is-active', unit, check=False) == 'active'
+
+
+def _tunnel_rules(run):
+    """What wg-quick adds besides the interface, if still there: routing rules and nft tables."""
+    def lines(*args):
+        return (run([*args], capture_output=True, text=True, timeout=30, check=False).stdout or '').splitlines()
+    rules = [family for family in ('-4', '-6') for line in lines('ip', family, 'rule', 'show')
+             if line.split()[-2:] == ['lookup', str(TUNNEL_TABLE)]]
+    tables = [line.split()[1:] for line in lines('nft', 'list', 'tables') if line.split()[-1:] == [f'wg-quick-{INTERFACE}']]
+    return rules, tables
 
 
 def _stop_tunnel(run):
@@ -441,8 +457,34 @@ def _stop_tunnel(run):
         return run(['ip', 'link', 'show', INTERFACE], capture_output=True, text=True, timeout=30, check=False).returncode == 0
     if there():
         run(['ip', 'link', 'delete', 'dev', INTERFACE], capture_output=True, text=True, timeout=30, check=False)
-        if there():
-            raise ConfigError('The 44Net tunnel could not be stopped. Restart the device and try again.')
+    # If wg-quick could not do its part, these are left and would keep steering traffic.
+    rules, tables = _tunnel_rules(run)
+    for family in rules:
+        for rule in (['table', 'main', 'suppress_prefixlength', '0'], ['table', str(TUNNEL_TABLE)]):
+            run(['ip', family, 'rule', 'delete', *rule], capture_output=True, text=True, timeout=30, check=False)
+    for table in tables:
+        run(['nft', 'delete', 'table', *table], capture_output=True, text=True, timeout=30, check=False)
+    if there() or ((rules or tables) and any(_tunnel_rules(run))):
+        raise ConfigError('The 44Net tunnel could not be stopped. Restart the device and try again.')
+
+
+def _start_tunnel(run, tries=45):
+    """Start the tunnel and say why if it fails. systemd keeps retrying it, so waiting for
+    systemctl itself could take forever."""
+    _stop_tunnel(run)
+    _systemctl(run, 'reset-failed', TUNNEL_UNIT, check=False)
+    _systemctl(run, 'start', '--no-block', TUNNEL_UNIT)
+    for _ in range(tries):
+        if _active(run, TUNNEL_UNIT):
+            return
+        state = _systemctl(run, 'show', '-p', 'SubState', '--value', TUNNEL_UNIT, check=False)
+        if state == 'failed' or state.startswith('auto-restart'):
+            log = run(['journalctl', '-u', TUNNEL_UNIT, '-n', '12', '-o', 'cat', '--no-pager'], capture_output=True, text=True, timeout=30, check=False)
+            # wg-quick echoes its commands after [#]; the rest are messages.
+            said = [x for x in (log.stdout or '').splitlines() if x.strip() and not x.startswith('[#]') and TUNNEL_UNIT not in x]
+            raise ConfigError(f"The 44Net tunnel did not start: {' '.join(said)[-300:] or 'no reason given'}")
+        time.sleep(1)
+    raise ConfigError('The 44Net tunnel did not start in time. Check the internet connection and the Endpoint in the WireGuard configuration.')
 
 
 def _files(settings, tunnel):
@@ -466,7 +508,7 @@ def _sync(settings, changed, run, probing=probe):
                 raise ConfigError(f"The 44Net firewall was refused: {(result.stderr or '').strip()[-300:]}")
         _systemctl(run, 'enable', TUNNEL_UNIT, TUNNEL_TIMER)
         if WIREGUARD in changed or not _active(run, TUNNEL_UNIT):
-            _systemctl(run, 'restart', TUNNEL_UNIT)
+            _start_tunnel(run)
         _systemctl(run, 'start', TUNNEL_TIMER)
     else:
         _stop_tunnel(run)

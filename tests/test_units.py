@@ -53,11 +53,20 @@ class FakeSystem:
 
     def __init__(self, fail=None):
         self.calls, self.active, self.fail = [], set(), fail
+        self.rules, self.substate = set(), ''
         self.files, self.stuck = [], False    # whether the tunnel's file was there at each call; a tunnel that will not stop
 
     def __call__(self, args, **_):
         self.calls.append(args)
         self.files.append(conf.WIREGUARD.exists())
+        if args[0] == 'ip' and args[2:4] == ['rule', 'show']:
+            return Result(0, '\n'.join(['0:\tfrom all lookup local'] + ([f'32765:\tnot from all fwmark 0xac0c lookup {conf.TUNNEL_TABLE}'] if args[1] in self.rules else [])))
+        if args[0] == 'ip' and args[2:4] == ['rule', 'delete'] and args[-1] == str(conf.TUNNEL_TABLE) and not self.stuck:
+            self.rules.discard(args[1])
+        if args[:2] == ['systemctl', 'show']:
+            return Result(0, self.substate)
+        if args[0] == 'journalctl':
+            return Result(0, '[#] ip link add\nRTNETLINK answers: Permission denied\n')
         if args[:3] == ['ip', 'link', 'show']:
             return Result(0 if self.stuck or conf.TUNNEL_UNIT in self.active else 1)
         if self.fail and self.fail(args):
@@ -132,6 +141,7 @@ class Tunnel(unittest.TestCase):
 
     def test_ipv6_only_when_the_tunnel_has_it(self):
         self.assertEqual(conf.parse_tunnel(WG)['allowed'], ['0.0.0.0/0'])
+        self.assertEqual(conf.parse_tunnel(WG)['addresses'], ['44.128.0.10/24'])
         self.assertIn('::/0', conf.parse_tunnel(WG.replace('fe80::1/64', '2001:db8::5/64'))['allowed'])
 
     def test_bad(self):
@@ -180,7 +190,7 @@ class Apply(unittest.TestCase):
         conf.apply(conf.validate(FORM)[0], None, self.system, answers)
         before = {p: p.read_bytes() for p in (conf.SETTINGS, *conf.INI.values()) if p.exists()}
         values, _ = conf.validate({**FORM, 'ysf_name': 'Changed', 'access': '44net'}, True)
-        for fail, probing in ((lambda a: a[0] == 'nft' and a[1] == '-f', answers), (lambda a: a[1] == 'restart' and 'wg-quick' in a[2], answers),
+        for fail, probing in ((lambda a: a[0] == 'nft' and a[1] == '-f', answers), (lambda a: a[1] == 'start' and 'wg-quick' in a[-1], answers),
                               (None, lambda *a, **k: False)):
             self.system.fail = fail
             with self.assertRaises(conf.ConfigError):
@@ -192,7 +202,8 @@ class Apply(unittest.TestCase):
 
     def test_firewall_loads_before_tunnel(self):
         conf.apply(conf.validate({**FORM, 'access': '44net'}, True)[0], conf.parse_tunnel(WG), self.system, answers)
-        kinds = [a for a in self.system.calls if a[0] == 'nft' or (a[1] == 'restart' and 'wg-quick' in a[2])]
+        kinds = [a for a in self.system.calls if a[0] == 'nft' or (a[1] == 'start' and 'wg-quick' in a[-1])]
+        kinds = [k for k in kinds if k[1] != 'list']
         self.assertEqual([k[0] for k in kinds[:2]], ['nft', 'systemctl'])
         self.assertEqual(conf.load()['tunnel_address'], '44.128.0.10')
         # A change of ports reloads the firewall but leaves the tunnel up.
@@ -224,6 +235,23 @@ class LeavingTunnel(unittest.TestCase):
         self.assertNotIn(['nft', 'delete', 'table', 'inet', 'wyse_reflector'], self.system.calls)
         self.assertTrue(conf.WIREGUARD.exists() and conf.FIREWALL.exists())
         self.assertEqual(conf.load()['access'], '44net')
+
+    def test_left_over_routing_rules_go(self):
+        self.system.rules = {'-4', '-6'}
+        conf.apply(conf.validate(FORM)[0], conf.load_tunnel(), self.system, answers)
+        self.assertEqual(self.system.rules, set())
+
+    def test_left_over_rules_that_stay_are_an_error(self):
+        self.system.rules, self.system.stuck = {'-4'}, True
+        with self.assertRaisesRegex(conf.ConfigError, 'could not be stopped'):
+            conf._stop_tunnel(self.system)
+
+    def test_a_tunnel_that_fails_says_why(self):
+        real, self.system.substate = conf._active, 'auto-restart'
+        self.addCleanup(setattr, conf, '_active', real)
+        conf._active = lambda run, unit: unit != conf.TUNNEL_UNIT and real(run, unit)
+        with self.assertRaisesRegex(conf.ConfigError, 'did not start: RTNETLINK answers: Permission denied'):
+            conf._start_tunnel(self.system)
 
 
 class Backup(unittest.TestCase):
@@ -359,7 +387,15 @@ class Update(unittest.TestCase):
             reflectorupdate.install(lambda _: None, run)
         self.assertEqual(reflectorupdate.VERSION.read_text().strip(), 'v0.1.0')
         for unit in reflectorupdate.SERVICES:
-            self.assertLess(calls.index(['systemctl', 'reset-failed', unit]), calls.index(['systemctl', 'restart', unit]))
+            refresh = next(i for i, c in enumerate(calls) if c[0] == 'python3')
+            self.assertLess(calls.index(['systemctl', 'reset-failed', unit]), refresh)
+            self.assertLess(refresh, calls.index(['systemctl', 'restart', unit]))
+
+    def test_rollback_reports_settings_that_failed(self):
+        self.addCleanup(setattr, reflectorupdate, 'healthy', reflectorupdate.healthy)
+        reflectorupdate.healthy = lambda units, run: True
+        with self.assertRaisesRegex(reflectorupdate.UpdateError, 'not everything started'):
+            reflectorupdate.install(lambda _: None, lambda args, **_: Result(1 if args[0] in ('sh', 'python3') else 0))
 
 
 class Helper(threading.Thread):
@@ -561,6 +597,21 @@ class Web(unittest.TestCase):
         self.assertNotIn('Sign in</h1>', self.b.get('/config').page)
         dashboard.PASSWORD_FILE.write_text(conf.hash_password('another password'))
         self.assertIn('Sign in</h1>', self.b.get('/config').page)
+
+    def test_password_changed_during_sign_in(self):
+        self.set_up()
+        problem, checked = dashboard.SESSIONS.check('192.0.2.9', 'correct horse')
+        self.assertEqual(problem, '')
+        dashboard.PASSWORD_FILE.write_text(conf.hash_password('another password'))
+        self.assertIsNone(dashboard.SESSIONS.get(dashboard.SESSIONS.create(checked)))
+
+    def test_no_data_is_not_stopped(self):
+        self.set_up()
+        self.assertIn('Running</span>', self.b.get('/').page)
+        dashboard.STATUS.unlink()
+        self.assertIn('Unknown</span>', self.b.get('/').page)
+        self.assertNotIn('Not running', self.b.page)
+        self.assertNotIn('0 NODES', self.b.page)
 
     def test_public_page(self):
         out = Browser(self.outside.server_address[1])

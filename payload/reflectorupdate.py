@@ -165,13 +165,15 @@ def restore(path, units, run=subprocess.run):
             shutil.copy2(item, fresh)
             os.replace(fresh, target)
     run(['systemctl', 'daemon-reload'], check=False)
+    # A service that crashed too often has to be forgiven before anything can start it.
+    for unit in SERVICES:
+        run(['systemctl', 'reset-failed', unit], check=False)
     # The failed release may have rewritten the generated files its own way.
-    run(['python3', '-I', '-c', f'import sys; sys.path.insert(0, "{LIB}"); import reflectorconf; reflectorconf.refresh()'], check=False)
+    refreshed = run(['python3', '-I', '-c', f'import sys; sys.path.insert(0, "{LIB}"); import reflectorconf; reflectorconf.refresh()'], check=False)
     for unit in units:
-        # A service that crashed too often has to be forgiven before it can start.
         run(['systemctl', 'reset-failed', unit], check=False)
         run(['systemctl', 'restart', unit], check=False)
-    return healthy(units, run)
+    return healthy(units, run) and refreshed.returncode == 0
 
 
 def _log(text):
