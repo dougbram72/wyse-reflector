@@ -17,7 +17,6 @@ import os
 import re
 import secrets
 import shutil
-import socket
 import sys
 import tempfile
 import threading
@@ -108,17 +107,14 @@ class System:
                 'uptime': float((read_text('/proc/uptime') or '0').split()[0])}
 
 
+REACHED = threading.local()     # .address: where the browser of the current request reached us
+
+
 def lan_address():
-    """This device's address on the local network (not the tunnel's), without sending anything."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(('10.255.255.254', 9))
-            address = sock.getsockname()[0]
-        if ipaddress.ip_address(address).is_private:
-            return address
-    except OSError:
-        pass
-    return ''
+    """This device's address on the local network. Asking the system which address it uses would
+    give the tunnel's when 44Net is on."""
+    address = getattr(REACHED, 'address', '')
+    return address if address and ipaddress.ip_address(address).is_private else ''
 
 
 def public_address(settings):
@@ -701,6 +697,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version, sys_version = 'WyseReflector', ''
 
     # -- plumbing
+
+    def setup(self):
+        super().setup()
+        REACHED.address = self.connection.getsockname()[0]
 
     def send(self, body, mime='text/html; charset=utf-8', code=200, headers=()):
         raw = body if isinstance(body, bytes) else body.encode('utf-8')

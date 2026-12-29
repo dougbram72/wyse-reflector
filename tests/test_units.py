@@ -457,6 +457,7 @@ class Web(unittest.TestCase):
         self.b.get('/register')
         self.assertIn('44.128.0.10', self.b.page)
         self.b.get('/')
+        self.assertIn('127.0.0.1:8080', self.b.page)
         self.assertIn('2 NODES LINKED', self.b.page)
         self.assertIn('&lt;b&gt;X&lt;/b&gt;', self.b.page)
         self.assertNotIn('203.0.113.9', self.b.page)
