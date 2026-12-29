@@ -34,6 +34,12 @@ settings = {'p25_port': 41000, 'ysf_port': 42000, 'nxdn_port': 41400, 'nxdn_tg':
 sys.exit(not all(conf.probe(settings, m, sys.argv[2]) for m in conf.MODES))
 PY
 }
+has() {  # has TEXT COMMAND...: its whole output is read first, as stopping early would fail the command
+    local text=$1 output code=0
+    shift
+    output=$("$@" 2>&1) || code=$?
+    if [ $code != 0 ] || [[ $output != *"$text"* ]]; then fail "no \"$text\" (exit $code) from $*: ${output:0:1500}"; fi
+}
 open_tcp() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 
 start $name
@@ -104,11 +110,11 @@ ok "the local network still reaches everything"
 tunnel on
 open_tcp 44.128.0.10 8081 || fail "public page"
 closed 8080
-curl -sf -m 5 http://44.128.0.10:8081/ | grep -q 'E2E Reflector'
+has 'E2E Reflector' curl -sSf -m 5 http://44.128.0.10:8081/
 [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://44.128.0.10:8081/config)" = 404 ]
 ok "the public status page is, and only that"
 for _ in $(seq 45); do docker exec $name grep -q '": [1-9]' /run/wyse-reflector/tunnel.json 2>/dev/null && break; sleep 1; done
-curl -sf "http://$(address $name):8080/status" | grep -q 'Connected</span>'
+has 'Connected</span>' curl -sSf "http://$(address $name):8080/status"
 ok "the dashboard shows the tunnel as connected"
 
 docker restart $name >/dev/null
@@ -151,8 +157,8 @@ docker exec -d $name python3 -m http.server 9000 --bind 127.0.0.1 --directory /r
 sleep 1
 before=$(pids)
 update
-docker exec $name wyse-reflector status | tee "$temp/status" | grep -q 'Release: v9.0.0'
-if grep -q 'NOT ANSWERING' "$temp/status"; then fail "a reflector stopped"; fi
+has 'Release: v9.0.0' docker exec $name wyse-reflector status
+if docker exec $name wyse-reflector status | grep 'NOT ANSWERING'; then fail "a reflector stopped"; fi
 [ "$before" = "$(pids)" ]
 ok "an update installs without dropping linked stations"
 publish v9.1.0 broken
@@ -160,7 +166,7 @@ docker exec $name pkill -f 'http.server 9000' || true
 docker exec -d $name python3 -m http.server 9000 --bind 127.0.0.1 --directory /root/site
 sleep 1
 if update; then fail "the broken release was accepted"; fi
-docker exec $name wyse-reflector status | grep -q 'Release: v9.0.0'
+has 'Release: v9.0.0' docker exec $name wyse-reflector status
 for _ in $(seq 20); do open_tcp "$(address $name)" 8080 && break; sleep 1; done
 [ "$(curl -s "http://$(address $name):8080/healthz")" = ok ]
 docker exec $name cmp /root/release/bin/P25Reflector /usr/local/lib/wyse-reflector/bin/P25Reflector
@@ -184,7 +190,7 @@ if docker exec $name nft list tables | grep wg-quick; then fail "WireGuard's own
 if docker exec $name nft list table inet wyse_reflector >/dev/null 2>&1; then fail "its firewall is still there"; fi
 probe "$(address $name)"
 }
-docker exec $name ip rule | grep -q 'lookup 44044' || fail "the tunnel does not use its own routing table"
+has 'lookup 44044' docker exec $name ip rule
 leave
 ok "switching 44Net off removes the tunnel, its routes and its firewall"
 tunnel ''
