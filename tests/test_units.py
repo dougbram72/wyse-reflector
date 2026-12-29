@@ -258,10 +258,11 @@ class Collector(unittest.TestCase):
     def test_ysf(self):
         t = collector.Tracker()
         self.feed(t, 'ysf', 'Currently linked repeaters/gateways:', '    N0CALL    : 192.0.2.5:42000 3/60', '    AB1CDE-RPT: 2001:db8::1:42000 3/60',
-                  'Received data from N0CALL     to ALL        at N0CALL-ND ', 'Network watchdog has expired')
+                  'Received data from ?????????? to ALL        at N0CALL-ND', 'Received data from N0CALL     to ALL        at N0CALL-ND', 'Network watchdog has expired')
         snap = self.snapshot(t)
         self.assertEqual([n['callsign'] for n in snap['modes']['ysf']['linked']], ['AB1CDE-RPT', 'N0CALL'])
         self.assertEqual((snap['calls'][0]['station'], snap['calls'][0]['node'], snap['calls'][0]['result']), ('N0CALL', 'N0CALL-ND', 'lost'))
+        self.assertEqual((len(snap['calls']), snap['calls'][0]['started']), (1, 1003.0))
         self.feed(t, 'ysf', 'No repeaters/gateways linked')
         self.assertEqual(self.snapshot(t)['modes']['ysf']['linked'], [])
 

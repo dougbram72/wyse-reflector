@@ -30,7 +30,9 @@ PREFIX = re.compile(r'^[A-Z]: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ ?')
 LINK_ROW = re.compile(r'^    (.{1,10}?)\s*: (\S+) \d+/\d+$')
 LINK_EVENT = re.compile(r'^(Adding|Removing) (.{1,10}?)\s*\(([^()\s]+)\)')
 CALL = re.compile(r'^Transmission from (.+?)\s* at (.+?)\s* to (TG )?(\d+)$')
-YSF_CALL = re.compile(r'^Received data from (.{10}) to (.{10}) at (.{10})$')
+# The names are padded to 10 characters, but journald drops the padding at the end of a line.
+YSF_CALL = re.compile(r'^Received data from (.{10}) to (.{10}) at (.{1,10})$')
+UNKNOWN = '?' * 10          # YSF: the caller or target was not in the first packet
 MODE_OF = {unit: mode for mode, unit in conf.UNITS.items()}
 
 
@@ -101,6 +103,10 @@ class Tracker:
         self.changed = True
 
     def _start(self, mode, r, when, source, node, target):
+        if r.active and r.active['node'] == clean(node) and UNKNOWN in (r.active['station'], r.active['target']):
+            # The same call, logged again now that a later packet has named the caller.
+            r.active.update(station=clean(source), target=target)
+            return
         if r.active:
             self._end(mode, r, when, 'lost')
         r.active = {'mode': mode, 'station': clean(source) or '?', 'node': clean(node), 'target': target, 'started': when}
