@@ -473,7 +473,8 @@ def _start_tunnel(run, tries=45):
     systemctl itself could take forever."""
     _stop_tunnel(run)
     _systemctl(run, 'reset-failed', TUNNEL_UNIT, check=False)
-    _systemctl(run, 'start', '--no-block', TUNNEL_UNIT)
+    # Whoever saves the settings came over the network, so do not wait for a sign that it is up.
+    _systemctl(run, 'start', '--no-block', '--job-mode=ignore-dependencies', TUNNEL_UNIT)
     for _ in range(tries):
         if _active(run, TUNNEL_UNIT):
             return

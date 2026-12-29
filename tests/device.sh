@@ -12,10 +12,11 @@ trap 'docker rm -f $name $name-new >/dev/null 2>&1 || true; ip link del wgtest 2
 trap 'fail "line $LINENO"' ERR
 
 modprobe wireguard
+# The empty machine-id says this is no first boot, which would turn on services an installed Debian has off.
 docker build -q -t $name - <<'DOCKER'
 FROM debian:trixie
 RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv procps iproute2 python3 \
-    python3-cryptography wireguard-tools nftables ca-certificates && rm -f /etc/machine-id
+    python3-cryptography wireguard-tools nftables ca-certificates && : > /etc/machine-id
 CMD ["/sbin/init"]
 DOCKER
 start() {
