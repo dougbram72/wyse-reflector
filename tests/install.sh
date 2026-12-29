@@ -15,7 +15,9 @@ common=(-machine q35 -enable-kvm -cpu host -smp 2 -m 2048 -display none -device 
 firmware() { cp $vars "$temp/$1.fd"; echo "-drive if=pflash,format=raw,readonly=on,file=$code -drive if=pflash,format=raw,file=$temp/$1.fd"; }
 shot() { echo "screendump $out/$2.ppm" | socat - "UNIX-CONNECT:$temp/$1.sock" >/dev/null; }
 
-# The boot menu, as a person would see it.
+# The boot menu, as a person would see it. It runs beside the installation below.
+menu_screens() {
+local menu
 # shellcheck disable=SC2046
 qemu-system-x86_64 "${common[@]}" $(firmware menu) -drive "file=$iso,format=raw,if=none,id=usb,readonly=on" -device qemu-xhci \
     -device usb-storage,drive=usb,bootindex=0 -monitor "unix:$temp/menu.sock,server,nowait" &
@@ -27,6 +29,9 @@ sleep 40
 shot menu installer
 kill $menu
 wait $menu 2>/dev/null || true
+}
+menu_screens &
+menu_job=$!
 
 # Install, with the questions a person would answer supplied in the installer's memory disk. The
 # image's own preseed file still does everything that is ours.
@@ -41,6 +46,7 @@ d-i passwd/make-user boolean false
 d-i passwd/root-password password only-for-this-test
 d-i passwd/root-password-again password only-for-this-test
 d-i time/zone string UTC
+d-i partman-auto/disk string /dev/sda
 d-i partman-auto/method string regular
 d-i partman-auto/choose_recipe select atomic
 d-i partman-partitioning/confirm_write_new_label boolean true
@@ -60,7 +66,17 @@ timeout 2400 qemu-system-x86_64 "${common[@]}" $(firmware disk) -drive "file=$te
     -nic user,model=virtio -kernel "$temp/vmlinuz" -initrd "$temp/initrd.gz" -serial "file:$out/installer.log" -monitor "unix:$temp/disk.sock,server,nowait" \
     -append "auto=true priority=critical preseed/file=/cdrom/reflector/preseed.cfg DEBIAN_FRONTEND=text console=ttyS0" &
 install=$!
-while kill -0 $install 2>/dev/null; do sleep 20; shot disk last-screen 2>/dev/null || true; done
+while kill -0 $install 2>/dev/null; do
+    sleep 10
+    # Every question has an answer above, so a prompt would wait for ever.
+    if grep -aq "Prompt: '?' for help" "$out/installer.log"; then
+        echo "The installer asked something the test does not answer:"
+        tail -c 2000 "$out/installer.log"
+        kill $install
+        exit 1
+    fi
+done
+wait $menu_job || echo "The boot menu screens could not be taken."
 wait $install || { tail -c 3000 "$out/installer.log"; exit 1; }
 echo "ok   installed from the image"
 qemu-img info "$temp/disk.qcow2" | grep 'disk size'
