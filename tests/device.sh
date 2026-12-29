@@ -127,6 +127,9 @@ shutil.copytree(release, folder)
 (folder / 'VERSION').write_text(tag + '\n')
 if breaks:
     (folder / 'dashboard.py').write_text('raise SystemExit("broken release")\n')
+    # Also a different reflector program, which will be running when it has to be put back.
+    with (folder / 'bin/P25Reflector').open('ab') as program:
+        program.write(b'changed')
 listing = site / 'repos/dougbram72/wyse-reflector'
 listing.mkdir(parents=True, exist_ok=True)
 name = f'wyse-reflector-{tag}.tar.gz'
@@ -159,7 +162,24 @@ if update; then fail "the broken release was accepted"; fi
 docker exec $name wyse-reflector status | grep -q 'Release: v9.0.0'
 for _ in $(seq 20); do open_tcp "$(address $name)" 8080 && break; sleep 1; done
 [ "$(curl -s "http://$(address $name):8080/healthz")" = ok ]
-ok "a broken update is rolled back"
+docker exec $name cmp /root/release/bin/P25Reflector /usr/local/lib/wyse-reflector/bin/P25Reflector
+probe "$(address $name)"
+docker exec $name systemctl is-active wyse-reflector-web wyse-reflector-collector wyse-p25reflector >/dev/null
+ok "a broken update is rolled back, running programs included"
+
+# Leaving 44Net takes the tunnel down completely.
+docker exec $name python3 -I -c '
+import sys
+sys.path.insert(0, "/usr/local/lib/wyse-reflector")
+import reflectorconf as c
+settings, errors = c.validate({**c.form_values(c.load()), "access": "local"})
+assert not errors, errors
+c.apply(settings, c.load_tunnel())'
+if docker exec $name ip link show wyse44net >/dev/null 2>&1; then fail "the tunnel is still up"; fi
+if docker exec $name ip rule | grep -q 51820; then fail "the tunnel's routes are still there"; fi
+if docker exec $name nft list table inet wyse_reflector >/dev/null 2>&1; then fail "its firewall is still there"; fi
+probe "$(address $name)"
+ok "switching 44Net off removes the tunnel, its routes and its firewall"
 
 start $name-new
 python3 "$here/e2e.py" restore "$(address $name-new)" "$temp/backup.json"

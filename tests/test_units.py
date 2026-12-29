@@ -53,18 +53,22 @@ class FakeSystem:
 
     def __init__(self, fail=None):
         self.calls, self.active, self.fail = [], set(), fail
+        self.files, self.stuck = [], False    # whether the tunnel's file was there at each call; a tunnel that will not stop
 
     def __call__(self, args, **_):
         self.calls.append(args)
+        self.files.append(conf.WIREGUARD.exists())
+        if args[:3] == ['ip', 'link', 'show']:
+            return Result(0 if self.stuck or conf.TUNNEL_UNIT in self.active else 1)
         if self.fail and self.fail(args):
             return Result(1, '', 'made to fail')
         if args[0] == 'systemctl':
-            names = [a for a in args[2:] if a != '--now']
+            names = [a for a in args[2:] if not a.startswith('--')]
             if args[1] == 'is-active':
                 return Result(0 if names[0] in self.active else 3, 'active' if names[0] in self.active else 'inactive')
             if args[1] in ('restart', 'start'):
                 self.active.update(names)
-            if args[1] == 'disable':
+            if args[1] in ('disable', 'stop'):
                 self.active.difference_update(names)
         return Result()
 
@@ -198,6 +202,30 @@ class Apply(unittest.TestCase):
         self.assertEqual(self.system.restarted(), ['wyse-p25reflector.service'])
 
 
+class LeavingTunnel(unittest.TestCase):
+    def setUp(self):
+        clean_root()
+        self.system = FakeSystem()
+        conf.apply(conf.validate({**FORM, 'access': '44net'}, True)[0], conf.parse_tunnel(WG), self.system, answers)
+        self.system.calls.clear()
+        self.system.files.clear()
+
+    def test_stops_before_its_files_go(self):
+        conf.apply(conf.validate(FORM)[0], conf.load_tunnel(), self.system, answers)
+        stop = self.system.calls.index(['systemctl', 'stop', conf.TUNNEL_UNIT])
+        self.assertTrue(self.system.files[stop])
+        self.assertLess(stop, self.system.calls.index(['nft', 'delete', 'table', 'inet', 'wyse_reflector']))
+        self.assertNotIn(conf.TUNNEL_UNIT, self.system.active)
+
+    def test_firewall_stays_if_it_will_not_stop(self):
+        self.system.stuck = True
+        with self.assertRaisesRegex(conf.ConfigError, 'could not be stopped'):
+            conf.apply(conf.validate(FORM)[0], conf.load_tunnel(), self.system, answers)
+        self.assertNotIn(['nft', 'delete', 'table', 'inet', 'wyse_reflector'], self.system.calls)
+        self.assertTrue(conf.WIREGUARD.exists() and conf.FIREWALL.exists())
+        self.assertEqual(conf.load()['access'], '44net')
+
+
 class Backup(unittest.TestCase):
     def setUp(self):
         clean_root()
@@ -317,7 +345,12 @@ class Update(unittest.TestCase):
             reflectorupdate.install(lambda _: None, FakeSystem())
 
     def test_failed_install_restores(self):
+        self.addCleanup(setattr, reflectorupdate, 'healthy', reflectorupdate.healthy)
+        reflectorupdate.healthy = lambda units, run: True
+        calls = []
+
         def run(args, **_):
+            calls.append(args)
             if args[0] == 'sh':
                 reflectorupdate.VERSION.write_text('broken')
                 return Result(1, '', 'no good')
@@ -325,6 +358,8 @@ class Update(unittest.TestCase):
         with self.assertRaisesRegex(reflectorupdate.UpdateError, 'put back'):
             reflectorupdate.install(lambda _: None, run)
         self.assertEqual(reflectorupdate.VERSION.read_text().strip(), 'v0.1.0')
+        for unit in reflectorupdate.SERVICES:
+            self.assertLess(calls.index(['systemctl', 'reset-failed', unit]), calls.index(['systemctl', 'restart', unit]))
 
 
 class Helper(threading.Thread):
@@ -520,6 +555,12 @@ class Web(unittest.TestCase):
         for _ in range(2):
             stranger.post('/login', {'password': 'guess'})
         self.assertIn('Incorrect', stranger.page)
+
+    def test_new_password_from_the_shell_signs_out(self):
+        self.set_up()
+        self.assertNotIn('Sign in</h1>', self.b.get('/config').page)
+        dashboard.PASSWORD_FILE.write_text(conf.hash_password('another password'))
+        self.assertIn('Sign in</h1>', self.b.get('/config').page)
 
     def test_public_page(self):
         out = Browser(self.outside.server_address[1])

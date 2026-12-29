@@ -662,13 +662,16 @@ class Sessions:
         token, now = secrets.token_urlsafe(32), time.monotonic()
         with self.lock:
             self.tokens = {k: v for k, v in self.tokens.items() if v['expires'] > now}
-            self.tokens[token] = {'csrf': secrets.token_urlsafe(24), 'expires': now + SESSION_SECONDS, 'draft': None}
+            self.tokens[token] = {'csrf': secrets.token_urlsafe(24), 'expires': now + SESSION_SECONDS, 'draft': None,
+                                  'password': self.password_hash()}
         return token
 
     def get(self, token):
         with self.lock:
             session = self.tokens.get(token)
-            return session if session and session['expires'] > time.monotonic() else None
+            # A new password, also one set from the shell, ends the sign-ins made with the old one.
+            good = session and session['expires'] > time.monotonic() and session['password'] == self.password_hash()
+            return session if good else None
 
     def end(self, token=None):
         with self.lock:

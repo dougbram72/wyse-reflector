@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -27,7 +28,9 @@ except ImportError:      # Windows, where the tests run: no lock
 ROOT = Path(os.environ.get('WYSE_REFLECTOR_ROOT', '/'))
 REPO = os.environ.get('WYSE_REFLECTOR_REPO', 'dougbram72/wyse-reflector')
 API = os.environ.get('WYSE_REFLECTOR_API', 'https://api.github.com')
-VERSION = ROOT / 'usr/local/lib/wyse-reflector/VERSION'
+LIB = ROOT / 'usr/local/lib/wyse-reflector'
+VERSION = LIB / 'VERSION'
+WEB_PORT = 8080
 BACKUPS = ROOT / 'var/backups/wyse-reflector'
 WORK = ROOT / 'var/tmp'
 LOG = ROOT / 'var/log/wyse-reflector-update.log'
@@ -131,12 +134,44 @@ def backup(stamp):
     return path
 
 
-def restore(path, run=subprocess.run):
-    with tarfile.open(path, 'r:gz') as archive:
-        archive.extractall(ROOT, filter='tar')
+def running(run=subprocess.run):
+    return [unit for unit in SERVICES if run(['systemctl', 'is-active', '--quiet', unit], check=False).returncode == 0]
+
+
+def healthy(units, run=subprocess.run, tries=40):
+    """Whether these services run and the web page answers, given a little time."""
+    for _ in range(tries):
+        try:
+            if fetch(f'http://127.0.0.1:{WEB_PORT}/healthz', 64, 3) == b'ok' and set(units) <= set(running(run)):
+                return True
+        except (OSError, UpdateError):
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def restore(path, units, run=subprocess.run):
+    """Put a backup back and start the services that ran before. Returns whether all is well."""
+    with tempfile.TemporaryDirectory(dir=WORK, prefix='wyse-reflector-') as temp:
+        with tarfile.open(path, 'r:gz') as archive:
+            archive.extractall(temp, filter='tar')
+        for item in sorted(Path(temp).rglob('*')):
+            target = ROOT / item.relative_to(temp)
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            # A running program cannot be overwritten, only replaced.
+            fresh = target.with_name(target.name + '.new')
+            shutil.copy2(item, fresh)
+            os.replace(fresh, target)
     run(['systemctl', 'daemon-reload'], check=False)
-    for unit in SERVICES:
-        run(['systemctl', 'try-restart', unit], check=False)
+    # The failed release may have rewritten the generated files its own way.
+    run(['python3', '-I', '-c', f'import sys; sys.path.insert(0, "{LIB}"); import reflectorconf; reflectorconf.refresh()'], check=False)
+    for unit in units:
+        # A service that crashed too often has to be forgiven before it can start.
+        run(['systemctl', 'reset-failed', unit], check=False)
+        run(['systemctl', 'restart', unit], check=False)
+    return healthy(units, run)
 
 
 def _log(text):
@@ -176,7 +211,7 @@ def install(progress=print, run=subprocess.run):
             except Exception as error:
                 raise UpdateError(f'Downloading {tag} failed: {error}') from None
             progress('Backing up the current version…')
-            saved = backup(time.strftime('%Y%m%d-%H%M%S'))
+            saved, units = backup(time.strftime('%Y%m%d-%H%M%S')), running(run)
             progress(f'Installing {tag}…')
             _log(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {tag} (was {current or 'unknown'})\n")
             try:
@@ -187,7 +222,8 @@ def install(progress=print, run=subprocess.run):
             _log(output)
             if code:
                 progress('That did not work; putting the previous version back…')
-                restore(saved, run)
+                well = restore(saved, units, run)
                 tail = '\n'.join(output.strip().splitlines()[-8:])
-                raise UpdateError(f'Installing {tag} failed and the previous version was put back. Details are in {LOG}.\n{tail}')
+                state = 'the previous version was put back' if well else 'the previous version was put back, but not everything started. Restart the device'
+                raise UpdateError(f'Installing {tag} failed; {state}. Details are in {LOG}.\n{tail}')
         return f'Installed {tag}.'

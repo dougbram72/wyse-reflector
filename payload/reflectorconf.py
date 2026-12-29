@@ -432,6 +432,19 @@ def _active(run, unit):
     return _systemctl(run, 'is-active', unit, check=False) == 'active'
 
 
+def _stop_tunnel(run):
+    """Take the tunnel down and make sure it is gone. wg-quick needs the tunnel's file for this, so
+    it comes before the file is changed or removed; the firewall is only removed afterwards."""
+    _systemctl(run, 'stop', TUNNEL_UNIT, check=False)
+
+    def there():
+        return run(['ip', 'link', 'show', INTERFACE], capture_output=True, text=True, timeout=30, check=False).returncode == 0
+    if there():
+        run(['ip', 'link', 'delete', 'dev', INTERFACE], capture_output=True, text=True, timeout=30, check=False)
+        if there():
+            raise ConfigError('The 44Net tunnel could not be stopped. Restart the device and try again.')
+
+
 def _files(settings, tunnel):
     """Every generated file: path -> (text or None to remove it, mode)."""
     use_tunnel = settings['access'] == '44net' and tunnel
@@ -456,6 +469,7 @@ def _sync(settings, changed, run, probing=probe):
             _systemctl(run, 'restart', TUNNEL_UNIT)
         _systemctl(run, 'start', TUNNEL_TIMER)
     else:
+        _stop_tunnel(run)
         _systemctl(run, 'disable', '--now', TUNNEL_UNIT, TUNNEL_TIMER, check=False)
         run(['nft', 'delete', 'table', 'inet', 'wyse_reflector'], capture_output=True, text=True, timeout=30, check=False)
     for mode in MODES:
@@ -485,7 +499,10 @@ def apply(settings, tunnel, run=subprocess.run, probing=probe):
         except OSError:
             saved[path] = None
     changed = set()
+    new_tunnel = wanted[WIREGUARD][0]
     try:
+        if saved[WIREGUARD] is not None and saved[WIREGUARD] != (new_tunnel or '').encode('utf-8'):
+            _stop_tunnel(run)
         for path, (text, mode) in wanted.items():
             if text is None:
                 if saved[path] is not None:
@@ -495,6 +512,11 @@ def apply(settings, tunnel, run=subprocess.run, probing=probe):
                 changed.add(path)
         _sync(settings, changed, run, probing)
     except Exception:
+        if WIREGUARD in changed:
+            try:
+                _stop_tunnel(run)
+            except (ConfigError, OSError, subprocess.SubprocessError):
+                pass    # Its firewall stays loaded: _sync() stops here too before removing that.
         for path, (_, mode) in wanted.items():
             if saved[path] is None:
                 path.unlink(missing_ok=True)
@@ -504,6 +526,7 @@ def apply(settings, tunnel, run=subprocess.run, probing=probe):
             if before['configured']:
                 _sync(before, changed, run, lambda *a, **k: True)
             else:
+                _stop_tunnel(run)
                 _systemctl(run, 'disable', '--now', TUNNEL_UNIT, TUNNEL_TIMER, *UNITS.values(), check=False)
         except (ConfigError, OSError, subprocess.SubprocessError):
             pass    # The first problem is the one to report.
