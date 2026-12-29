@@ -322,7 +322,7 @@ def side(settings, status, requester, public, now):
     services = ''
     for m in conf.enabled(settings):
         unit = status['modes'].get(m, {}).get('unit', 'unknown')
-        services += row(f'{LABELS[m]} reflector', f'<span class="{"good" if unit == "active" else "failed"}">{"Running" if unit == "active" else esc(unit).capitalize()}</span>')
+        services += row(f'{LABELS[m]} reflector', f'<span class="{"good" if unit == "active" else "failed"}">{"Running" if unit == "active" else "Not running"}</span>')
     if settings['access'] == '44net':
         words, color = tunnel_state(status, now)
         services += row('44Net tunnel', f'<span class="{color}">{words}</span>')

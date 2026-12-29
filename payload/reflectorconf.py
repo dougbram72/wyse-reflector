@@ -87,6 +87,12 @@ def enabled(settings):
     return [m for m in MODES if settings[f'{m}_enabled']]
 
 
+def names(settings):
+    """The enabled reflectors in words: P25, YSF and NXDN."""
+    words = [LABELS[m] for m in enabled(settings)]
+    return ' and '.join(filter(None, (', '.join(words[:-1]), words[-1])))
+
+
 def number(settings, mode):
     """The talkgroup or YSF number shown for a reflector."""
     return settings['ysf_id' if mode == 'ysf' else f'{mode}_tg']

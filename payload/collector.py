@@ -20,6 +20,7 @@ import reflectorconf as conf  # noqa: E402
 STATUS = Path(os.environ.get('WYSE_REFLECTOR_STATUS', '/run/wyse-reflector-status/status.json'))
 HISTORY_FILE = Path(os.environ.get('WYSE_REFLECTOR_HISTORY', '/var/lib/wyse-reflector-collector/calls.json'))
 TUNNEL_STATE = Path(os.environ.get('WYSE_REFLECTOR_TUNNEL', '/run/wyse-reflector/tunnel.json'))
+SERVICES = Path(os.environ.get('WYSE_REFLECTOR_CGROUPS', '/sys/fs/cgroup/system.slice'))
 HISTORY = 100
 REPLAY = 4000               # journal lines read at start, enough for the last list of links
 REFCHECK = 'RFCKRD0'        # DVRef's checker; it links for a moment, as conf.PROBE_NAME does
@@ -163,13 +164,17 @@ def follow(tracker, state):
         time.sleep(5)
 
 
-def unit_states(run=subprocess.run):
-    try:
-        result = run(['systemctl', 'is-active', *MODE_OF], capture_output=True, text=True, timeout=5, check=False)
-        lines = result.stdout.split()
-    except (OSError, subprocess.SubprocessError):
-        lines = []
-    return dict(zip(MODE_OF.values(), lines)) if len(lines) == len(MODE_OF) else {}
+def unit_states():
+    """Which reflectors have a running process. Read from the services' control groups, because
+    systemd does not always answer an unprivileged program."""
+    states = {}
+    for unit, mode in MODE_OF.items():
+        try:
+            running = 'populated 1' in (SERVICES / unit / 'cgroup.events').read_text(encoding='ascii')
+        except OSError:
+            running = False
+        states[mode] = 'active' if running else 'inactive'
+    return states
 
 
 def read_json(path, default):

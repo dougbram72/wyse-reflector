@@ -3,6 +3,7 @@
 # Leaves build/work/bin/*Reflector and build/work/DVReflectors-source.tar.gz.
 set -eu
 cd "$(dirname "$0")"
+# shellcheck source=build/reflectors.env
 . ./reflectors.env
 mkdir -p work/bin
 [ -d work/DVReflectors ] || git clone -q "$REFLECTORS_REPO" work/DVReflectors

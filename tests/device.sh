@@ -40,8 +40,10 @@ python3 "$here/e2e.py" setup "$(address $name)" "$temp/backup.json"
 docker exec $name wyse-reflector status
 
 # Nothing private is readable by the page's account, and it cannot write the settings.
-docker exec -u wrweb $name sh -c '! cat /etc/wyse-reflector/44net.json 2>/dev/null; ! touch /etc/wyse-reflector/x 2>/dev/null; ! ls /etc/wireguard/* 2>/dev/null'
-ok "the web page's account cannot read keys or write settings"
+as_web() { docker exec -u wrweb $name "$@" >/dev/null 2>&1; }
+as_web cat /etc/wyse-reflector/settings.json || fail "the web page's account cannot read the settings"
+if as_web touch /etc/wyse-reflector/x || as_web touch /etc/wyse-reflector/settings.json; then fail "it can write the settings"; fi
+ok "the web page's account can read the settings but not write them"
 # A planted link must not be followed by the root helper.
 docker exec -u wrweb $name ln -s /etc/shadow /run/wyse-reflector/requests/request.json
 sleep 2
@@ -82,10 +84,16 @@ tunnel ''
 for _ in $(seq 20); do ping -c1 -W1 44.128.0.10 >/dev/null 2>&1 && break; done
 probe 44.128.0.10
 ok "all three reflectors answer through the tunnel"
+for file in /etc/wyse-reflector/44net.json /etc/wireguard/wyse44net.conf; do
+    docker exec $name test -s $file
+    if as_web cat $file; then fail "the web page's account can read $file"; fi
+done
+ok "the web page's account cannot read the tunnel's private key"
 ip route add 44.128.0.10/32 dev wgtest src 198.51.100.7
 probe 44.128.0.10
 ok "they answer stations elsewhere on the internet"
-for port in 22 8080 8081; do ! open_tcp 44.128.0.10 $port || fail "TCP $port is open to the tunnel"; done
+closed() { if open_tcp 44.128.0.10 "$1"; then fail "TCP $1 is open to the tunnel ${2:-}"; fi; }
+for port in 22 8080 8081; do closed $port; done
 ok "the settings page is not reachable through the tunnel"
 docker exec $name test ! -e /tmp/owned
 ok "commands in the tunnel file did not run"
@@ -94,7 +102,7 @@ open_tcp "$(address $name)" 8080
 ok "the local network still reaches everything"
 tunnel on
 open_tcp 44.128.0.10 8081 || fail "public page"
-! open_tcp 44.128.0.10 8080 || fail "TCP 8080 is open to the tunnel"
+closed 8080
 curl -sf -m 5 http://44.128.0.10:8081/ | grep -q 'E2E Reflector'
 [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://44.128.0.10:8081/config)" = 404 ]
 ok "the public status page is, and only that"
@@ -106,7 +114,7 @@ docker restart $name >/dev/null
 sleep 5
 for _ in $(seq 30); do probe 44.128.0.10 && break; done
 probe 44.128.0.10
-! open_tcp 44.128.0.10 8080 || fail "TCP 8080 is open to the tunnel after a restart"
+closed 8080 "after a restart"
 ok "everything comes back after a restart, firewall included"
 
 # Updates, from a stand-in for GitHub: a good release, then one whose installer fails.
@@ -140,14 +148,14 @@ sleep 1
 before=$(pids)
 update
 docker exec $name wyse-reflector status | tee "$temp/status" | grep -q 'Release: v9.0.0'
-! grep -q 'NOT ANSWERING' "$temp/status"
+if grep -q 'NOT ANSWERING' "$temp/status"; then fail "a reflector stopped"; fi
 [ "$before" = "$(pids)" ]
 ok "an update installs without dropping linked stations"
 publish v9.1.0 broken
 docker exec $name pkill -f 'http.server 9000' || true
 docker exec -d $name python3 -m http.server 9000 --bind 127.0.0.1 --directory /root/site
 sleep 1
-! update || fail "the broken release was accepted"
+if update; then fail "the broken release was accepted"; fi
 docker exec $name wyse-reflector status | grep -q 'Release: v9.0.0'
 for _ in $(seq 20); do open_tcp "$(address $name)" 8080 && break; sleep 1; done
 [ "$(curl -s "http://$(address $name):8080/healthz")" = ok ]

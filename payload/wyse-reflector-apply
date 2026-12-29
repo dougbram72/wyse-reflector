@@ -74,7 +74,7 @@ def save_settings(request):
     if errors:
         raise conf.ConfigError('Settings were not accepted: ' + ' '.join(errors[k] for k in sorted(errors)))
     conf.apply(settings, tunnel)
-    return 'Settings saved. ' + ' and '.join(conf.LABELS[m] for m in conf.enabled(settings)) + ' running.'
+    return 'Settings saved. ' + conf.names(settings) + ' running.'
 
 
 def save_password(request):
@@ -102,7 +102,7 @@ def save_backup(request):
 
 def restore(request):
     settings = conf.restore_backup(text(request, 'file'), text(request, 'passphrase'))
-    return 'Backup restored. ' + ' and '.join(conf.LABELS[m] for m in conf.enabled(settings)) + ' running.'
+    return 'Backup restored. ' + conf.names(settings) + ' running.'
 
 
 def update(request):

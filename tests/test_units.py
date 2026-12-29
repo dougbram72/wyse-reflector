@@ -104,6 +104,12 @@ class Settings(unittest.TestCase):
         self.assertEqual(errors, {})
         self.assertEqual((values['nxdn_name'], values['nxdn_tg'], values['nxdn_port']), ('', '', '41400'))
 
+    def test_names(self):
+        off = dict.fromkeys(('p25_enabled', 'ysf_enabled', 'nxdn_enabled'), False)
+        self.assertEqual(conf.names({**off, 'ysf_enabled': True}), 'YSF')
+        self.assertEqual(conf.names({**off, 'p25_enabled': True, 'ysf_enabled': True}), 'P25 and YSF')
+        self.assertEqual(conf.names(dict.fromkeys(off, True)), 'P25, YSF and NXDN')
+
     def test_ini(self):
         values, _ = conf.validate({**FORM, 'nxdn_enabled': 'on', 'nxdn_name': 'Test', 'nxdn_tg': '12345', 'nxdn_port': '41400', 'ysf_id': '12345'})
         self.assertIn('TG=12345\nDaemon=0', conf.render_ini(values, 'nxdn'))
@@ -266,6 +272,12 @@ class Collector(unittest.TestCase):
         again = collector.Tracker(first.calls)
         self.feed(again, 'nxdn', *lines)
         self.assertEqual(len(again.calls), 1)
+
+    def test_running(self):
+        collector.SERVICES = BASE / 'cgroup'
+        (collector.SERVICES / conf.UNITS['p25']).mkdir(parents=True)
+        (collector.SERVICES / conf.UNITS['p25'] / 'cgroup.events').write_text('populated 1\nfrozen 0\n')
+        self.assertEqual(collector.unit_states(), {'p25': 'active', 'ysf': 'inactive', 'nxdn': 'inactive'})
 
     def test_bytes_message(self):
         self.assertEqual(collector.journal_message({'MESSAGE': [65, 255, 66]}), 'A\ufffdB')

@@ -10,17 +10,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
 jobs:
   unit:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y python3-cryptography shellcheck
-      - run: shellcheck payload/*.sh payload/tunnel-state build/*.sh tests/*.sh
+      - run: shellcheck -x payload/*.sh payload/tunnel-state build/*.sh tests/*.sh
       - run: python3 tests/test_units.py
 
   build:
