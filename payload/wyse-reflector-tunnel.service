@@ -1,0 +1,6 @@
+[Unit]
+Description=Note when the 44Net tunnel was last in contact
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/lib/wyse-reflector/tunnel-state

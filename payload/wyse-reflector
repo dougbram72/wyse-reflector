@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""Look after a Wyse Reflector from a shell, as root.
+
+  wyse-reflector status                 what is running
+  wyse-reflector password               set the settings page password (also if it is forgotten)
+  wyse-reflector backup FILE            save the settings to a file
+  wyse-reflector restore FILE           load them from a file
+  wyse-reflector update                 look for a newer release
+  wyse-reflector update install         install it
+"""
+import getpass
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, '/usr/local/lib/wyse-reflector')
+import reflectorconf as conf  # noqa: E402
+import reflectorupdate  # noqa: E402
+
+
+def status():
+    settings = conf.load()
+    print('Release:', conf.installed_version() or 'unknown')
+    if not settings['configured']:
+        print(f'Not set up yet: open http://<this address>:{conf.WEB_PORT} in a browser.')
+        return
+    for mode in conf.enabled(settings):
+        answer = 'answering' if conf.probe(settings, mode) else 'NOT ANSWERING'
+        print(f"{conf.LABELS[mode]}: {settings[mode + '_name']} {conf.number(settings, mode)}, "
+              f"UDP {settings[mode + '_port']}, {answer}")
+    if settings['access'] == '44net':
+        print('44Net address:', settings['tunnel_address'])
+
+
+def password():
+    import grp
+    first = getpass.getpass('New password (8 or more characters): ')
+    if len(first) < 8:
+        raise conf.ConfigError('Password too short; nothing changed.')
+    if getpass.getpass('Repeat password: ') != first:
+        raise conf.ConfigError('Passwords did not match; nothing changed.')
+    path = conf.CONFIG / 'web-password'
+    conf.write_file(path, conf.hash_password(first) + '\n', 0o600)
+    os.chown(path, 0, grp.getgrnam('wrweb').gr_gid)
+    path.chmod(0o640)
+    print('Password saved.')
+
+
+def backup(target):
+    phrase = getpass.getpass('Backup password (blank for none): ')
+    if phrase and getpass.getpass('Repeat password: ') != phrase:
+        raise conf.ConfigError('Passwords did not match; nothing saved.')
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(conf.make_backup(phrase))
+    print(f'Saved to {target}.' + ('' if phrase else ' It is not encrypted; keep it private.'))
+
+
+def restore(source):
+    text = Path(source).read_text(encoding='utf-8')
+    try:
+        conf.read_backup(text)
+        phrase = ''
+    except conf.ConfigError as error:
+        if 'has a password' not in str(error):
+            raise
+        phrase = getpass.getpass('Backup password: ')
+    conf.restore_backup(text, phrase)
+    print('Backup restored.')
+
+
+def update(install):
+    if install:
+        print(reflectorupdate.install(progress=print))
+        return
+    found = reflectorupdate.check()
+    print('Installed:', found['installed'] or 'unknown')
+    print(found['error'] or (f"{found['latest']} is available: wyse-reflector update install" if found['update'] else 'Up to date.'))
+
+
+def main(args):
+    actions = {('status',): status, ('password',): password, ('update',): lambda: update(False), ('update', 'install'): lambda: update(True)}
+    if len(args) == 2 and args[0] in ('backup', 'restore'):
+        action = lambda: (backup if args[0] == 'backup' else restore)(args[1])  # noqa: E731
+    elif tuple(args) in actions:
+        action = actions[tuple(args)]
+    else:
+        print(__doc__.strip())
+        return 2
+    if os.geteuid() != 0:
+        print('Run this as root (su -).')
+        return 1
+    try:
+        action()
+    except (conf.ConfigError, reflectorupdate.UpdateError, OSError, UnicodeDecodeError) as error:
+        print(error)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print('\nCancelled; nothing changed.')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

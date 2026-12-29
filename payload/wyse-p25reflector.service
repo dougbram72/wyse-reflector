@@ -1,0 +1,22 @@
+[Unit]
+Description=P25 reflector
+After=network.target
+
+[Service]
+ExecStart=/usr/local/lib/wyse-reflector/bin/P25Reflector /etc/wyse-reflector/P25Reflector.ini
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

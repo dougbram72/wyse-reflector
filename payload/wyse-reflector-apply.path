@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for changes from the Wyse Reflector web page
+
+[Path]
+PathExists=/run/wyse-reflector/requests/request.json
+Unit=wyse-reflector-apply.service
+
+[Install]
+WantedBy=multi-user.target

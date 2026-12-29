@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+build/work/
+build/dist/
+payload/VERSION
+*.iso
+# Backups and tunnel files hold private keys.
+wyse-reflector-*.json

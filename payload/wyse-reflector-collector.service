@@ -1,0 +1,23 @@
+[Unit]
+Description=Wyse Reflector activity collector
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/wyse-reflector/collector.py
+Restart=always
+RestartSec=5
+User=wrcollect
+Group=wrcollect
+SupplementaryGroups=systemd-journal
+RuntimeDirectory=wyse-reflector-status
+RuntimeDirectoryMode=0755
+StateDirectory=wyse-reflector-collector
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

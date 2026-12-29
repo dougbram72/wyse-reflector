@@ -1,0 +1,25 @@
+[Unit]
+Description=Wyse Reflector web page
+After=network.target systemd-tmpfiles-setup.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/wyse-reflector/dashboard.py
+Restart=on-failure
+RestartSec=5
+User=wrweb
+Group=wrweb
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/wyse-reflector/requests
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

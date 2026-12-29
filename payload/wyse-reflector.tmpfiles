@@ -1,0 +1,3 @@
+d /run/wyse-reflector 0755 root root -
+d /run/wyse-reflector/requests 0770 root wrweb -
+d /run/wyse-reflector/results 0755 root root -

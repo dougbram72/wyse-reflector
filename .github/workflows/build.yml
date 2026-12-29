@@ -1,0 +1,90 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography shellcheck
+      - run: shellcheck payload/*.sh payload/tunnel-state build/*.sh tests/*.sh
+      - run: python3 tests/test_units.py
+
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates make g++ python3 xorriso
+      - uses: actions/checkout@v4
+      - run: sh build/build-reflectors.sh
+      - run: python3 build/bundle.py ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+      - run: python3 build/build-iso.py --output "build/dist/Wyse-Reflector-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'untagged' }}-amd64.iso"
+      - run: cp build/work/DVReflectors-source.tar.gz build/dist/ && cd build/dist && sha256sum *.iso *.tar.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            build/dist/*.iso
+            build/dist/*.tar.gz
+            build/dist/SHA256SUMS
+          compression-level: 0
+          retention-days: 14
+
+  device:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: release, path: release}
+      - run: sudo apt-get update && sudo apt-get install -y wireguard-tools python3-cryptography
+      - run: mkdir unpacked && tar -xzf release/wyse-reflector-*.tar.gz -C unpacked
+      - run: sudo bash tests/device.sh unpacked/wyse-reflector
+
+  install:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: release, path: release}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf xorriso cpio socat python3-cryptography netpbm
+      - run: sudo bash tests/install.sh release/*.iso screens
+      - if: always()
+        run: sudo chown -R "$USER" screens; cd screens && for f in *.ppm; do pnmtopng "$f" > "${f%.ppm}.png"; done; rm -f *.ppm
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: screens, path: screens, retention-days: 14}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unit, build, device, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: release, path: release}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch -f origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents:body)' "$TAG" > notes.md
+          gh release create "$TAG" release/* --verify-tag --title "Wyse Reflector $TAG" --notes-file notes.md

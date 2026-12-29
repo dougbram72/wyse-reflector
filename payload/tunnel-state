@@ -1,0 +1,7 @@
+#!/bin/sh
+# The last WireGuard handshake, for the dashboard. Only root may ask WireGuard.
+set -eu
+seen=$(wg show wyse44net latest-handshakes 2>/dev/null | awk 'NR == 1 { print $2 }')
+printf '{"handshake": %d}\n' "${seen:-0}" > /run/wyse-reflector/tunnel.json.new
+chmod 0644 /run/wyse-reflector/tunnel.json.new
+mv /run/wyse-reflector/tunnel.json.new /run/wyse-reflector/tunnel.json

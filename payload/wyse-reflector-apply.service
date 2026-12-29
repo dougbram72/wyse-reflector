@@ -1,0 +1,8 @@
+[Unit]
+Description=Carry out a change from the Wyse Reflector web page
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wyse-reflector-apply
+# A software update can take several minutes.
+TimeoutStartSec=30min

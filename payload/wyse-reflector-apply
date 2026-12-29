@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+"""Carry out a request from the web page (runs as root).
+
+wyse-reflector-apply.path starts this when the page's unprivileged account puts request.json in
+/run/wyse-reflector/requests. That account can write the directory, so nothing in it is trusted:
+requests are opened without following links, limited in size and checked again here. Results go
+to the root-owned /run/wyse-reflector/results/<id>.json.
+"""
+import datetime as dt
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+sys.path.insert(0, '/usr/local/lib/wyse-reflector')
+import reflectorconf as conf  # noqa: E402
+import reflectorupdate  # noqa: E402
+
+REQUESTS = Path('/run/wyse-reflector/requests')
+RESULTS = Path('/run/wyse-reflector/results')
+PASSWORD_FILE = conf.CONFIG / 'web-password'
+LAST_UPDATE = RESULTS / 'update.json'
+MAX_REQUEST = 512 * 1024
+KEEP_RESULTS = 20
+
+
+def read_request():
+    path = REQUESTS / 'request.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        path.unlink(missing_ok=True)    # A link, for example; leaving it would start us again.
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REQUEST:
+            raise ValueError('The request is not a small regular file.')
+        with os.fdopen(os.dup(fd), 'rb') as handle:
+            data = handle.read(MAX_REQUEST + 1)
+    finally:
+        os.close(fd)
+        path.unlink(missing_ok=True)
+    request = json.loads(data.decode('utf-8'))
+    if not isinstance(request, dict) or not re.fullmatch(r'[0-9a-f]{16}', str(request.get('id'))):
+        raise ValueError('The request is not valid.')
+    return request
+
+
+def text(request, name):
+    value = request.get(name)
+    return value if isinstance(value, str) else ''
+
+
+def write_result(request_id, ok, message, **extra):
+    result = {'id': request_id, 'ok': ok, 'message': message, 'time': dt.datetime.now(dt.timezone.utc).isoformat(), **extra}
+    conf.write_file(RESULTS / f'{request_id}.json', json.dumps(result))
+    old = sorted((p for p in RESULTS.glob('*.json') if p != LAST_UPDATE), key=lambda p: p.stat().st_mtime)
+    for path in old[:-KEEP_RESULTS]:
+        path.unlink(missing_ok=True)
+    return result
+
+
+def save_settings(request):
+    form = request.get('form')
+    if not isinstance(form, dict):
+        raise conf.ConfigError('The request has no settings.')
+    pasted = text(request, 'tunnel_text').strip()
+    tunnel = conf.parse_tunnel(pasted) if pasted else None if request.get('forget_tunnel') is True else conf.load_tunnel()
+    settings, errors = conf.validate(form, bool(tunnel))
+    if errors:
+        raise conf.ConfigError('Settings were not accepted: ' + ' '.join(errors[k] for k in sorted(errors)))
+    conf.apply(settings, tunnel)
+    return 'Settings saved. ' + ' and '.join(conf.LABELS[m] for m in conf.enabled(settings)) + ' running.'
+
+
+def save_password(request):
+    if not conf.valid_hash(request.get('hash')):
+        raise conf.ConfigError('The password could not be saved.')
+    if request.get('first') is True and PASSWORD_FILE.exists():
+        raise conf.ConfigError('A password is already set.')
+    conf.write_file(PASSWORD_FILE, request['hash'] + '\n', 0o600)
+    os.chown(PASSWORD_FILE, 0, REQUESTS.stat().st_gid)
+    PASSWORD_FILE.chmod(0o640)
+    return 'Password saved.'
+
+
+def save_backup(request):
+    """Leave the backup where only the page's account can fetch it; the page deletes it at once."""
+    data = conf.make_backup(text(request, 'passphrase'))
+    # O_EXCL also refuses a link planted under this name.
+    fd = os.open(REQUESTS / f"{request['id']}.backup", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        os.fchown(handle.fileno(), REQUESTS.stat().st_uid, REQUESTS.stat().st_gid)
+        os.fchmod(handle.fileno(), 0o640)
+        handle.write(data)
+    return 'Backup ready.'
+
+
+def restore(request):
+    settings = conf.restore_backup(text(request, 'file'), text(request, 'passphrase'))
+    return 'Backup restored. ' + ' and '.join(conf.LABELS[m] for m in conf.enabled(settings)) + ' running.'
+
+
+def update(request):
+    def progress(message):
+        write_result(request['id'], None, message, running=True)
+    return reflectorupdate.install(progress=progress)
+
+
+ACTIONS = {'settings': save_settings, 'password': save_password, 'backup': save_backup, 'restore': restore, 'update': update}
+
+
+def main():
+    try:
+        request = read_request()
+    except (OSError, ValueError, RecursionError) as error:
+        print(f'Ignored a bad request: {error}')
+        return 1
+    if request is None:
+        return 0
+    kind = request.get('kind')
+    try:
+        if kind not in ACTIONS:
+            raise conf.ConfigError('Unknown request.')
+        ok, message = True, ACTIONS[kind](request)
+    except (conf.ConfigError, reflectorupdate.UpdateError) as error:
+        ok, message = False, str(error)
+    except Exception as error:      # Every failure must reach the page.
+        ok, message = False, f'Something went wrong: {error}'
+    result = write_result(request['id'], ok, message)
+    if kind == 'update':
+        conf.write_file(LAST_UPDATE, json.dumps(result))
+    print(message)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,158 @@
+#!/bin/bash
+# Run a release on a real Debian 13 system (a container with systemd), with a real WireGuard
+# tunnel to this machine. Needs Docker and root: sudo tests/device.sh build/dist/wyse-reflector
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+release=$(realpath "$1")
+temp=$(mktemp -d)
+name=wyse-reflector-test
+ok() { echo "ok   $*"; }
+fail() { echo "FAIL $*"; docker exec $name journalctl -b --no-pager -n 150 || true; exit 1; }
+trap 'docker rm -f $name $name-new >/dev/null 2>&1 || true; ip link del wgtest 2>/dev/null || true' EXIT
+trap 'fail "line $LINENO"' ERR
+
+modprobe wireguard
+docker build -q -t $name - <<'DOCKER'
+FROM debian:trixie
+RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv procps iproute2 python3 \
+    python3-cryptography wireguard-tools nftables ca-certificates && rm -f /etc/machine-id
+CMD ["/sbin/init"]
+DOCKER
+start() {
+    docker run -d --name "$1" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock $name >/dev/null
+    docker cp -q "$release" "$1":/root/release
+    for _ in $(seq 30); do docker exec "$1" systemctl list-units >/dev/null 2>&1 && break; sleep 1; done
+    docker exec "$1" sh /root/release/upgrade.sh >"$temp/install.log" 2>&1 || { cat "$temp/install.log"; fail install; }
+}
+address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+probe() { python3 - "$here" "$@" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + '/../payload')
+import reflectorconf as conf
+settings = {'p25_port': 41000, 'ysf_port': 42000, 'nxdn_port': 41400, 'nxdn_tg': '12346'}
+sys.exit(not all(conf.probe(settings, m, sys.argv[2]) for m in conf.MODES))
+PY
+}
+open_tcp() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+
+start $name
+python3 "$here/e2e.py" setup "$(address $name)" "$temp/backup.json"
+docker exec $name wyse-reflector status
+
+# Nothing private is readable by the page's account, and it cannot write the settings.
+docker exec -u wrweb $name sh -c '! cat /etc/wyse-reflector/44net.json 2>/dev/null; ! touch /etc/wyse-reflector/x 2>/dev/null; ! ls /etc/wireguard/* 2>/dev/null'
+ok "the web page's account cannot read keys or write settings"
+# A planted link must not be followed by the root helper.
+docker exec -u wrweb $name ln -s /etc/shadow /run/wyse-reflector/requests/request.json
+sleep 2
+docker exec $name sh -c '! test -L /run/wyse-reflector/requests/request.json'
+ok "a planted link is refused"
+
+# A tunnel to this machine, which plays the 44Net endpoint and the internet behind it.
+gateway=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' $name)
+ours=$(wg genkey) theirs=$(wg genkey)
+ip link add wgtest type wireguard
+wg set wgtest listen-port 44008 private-key <(echo "$ours") peer "$(echo "$theirs" | wg pubkey)" allowed-ips 44.128.0.10/32
+ip address add 44.128.0.1/24 dev wgtest
+ip address add 198.51.100.7/32 dev wgtest
+ip link set wgtest up
+cat > "$temp/tunnel.conf" <<CONF
+[Interface]
+PrivateKey = $theirs
+Address = fe80::5/64, 44.128.0.10/24
+PostUp = touch /tmp/owned
+[Peer]
+PublicKey = $(echo "$ours" | wg pubkey)
+Endpoint = $gateway:44008
+AllowedIPs = 0.0.0.0/0, ::/0
+CONF
+tunnel() {  # tunnel PUBLIC_PAGE: turn on 44Net the way the root helper does
+    docker cp -q "$temp/tunnel.conf" $name:/root/tunnel.conf
+    docker exec $name python3 -I -c '
+import sys
+sys.path.insert(0, "/usr/local/lib/wyse-reflector")
+import reflectorconf as c
+tunnel = c.parse_tunnel(open("/root/tunnel.conf").read())
+form = {**c.form_values(c.load()), "access": "44net", "public_page": sys.argv[1]}
+settings, errors = c.validate(form, True)
+assert not errors, errors
+c.apply(settings, tunnel)' "$1"
+}
+tunnel ''
+for _ in $(seq 20); do ping -c1 -W1 44.128.0.10 >/dev/null 2>&1 && break; done
+probe 44.128.0.10
+ok "all three reflectors answer through the tunnel"
+ip route add 44.128.0.10/32 dev wgtest src 198.51.100.7
+probe 44.128.0.10
+ok "they answer stations elsewhere on the internet"
+for port in 22 8080 8081; do ! open_tcp 44.128.0.10 $port || fail "TCP $port is open to the tunnel"; done
+ok "the settings page is not reachable through the tunnel"
+docker exec $name test ! -e /tmp/owned
+ok "commands in the tunnel file did not run"
+probe "$(address $name)"
+open_tcp "$(address $name)" 8080
+ok "the local network still reaches everything"
+tunnel on
+open_tcp 44.128.0.10 8081 || fail "public page"
+! open_tcp 44.128.0.10 8080 || fail "TCP 8080 is open to the tunnel"
+curl -sf -m 5 http://44.128.0.10:8081/ | grep -q 'E2E Reflector'
+[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://44.128.0.10:8081/config)" = 404 ]
+ok "the public status page is, and only that"
+for _ in $(seq 45); do docker exec $name grep -q '": [1-9]' /run/wyse-reflector/tunnel.json 2>/dev/null && break; sleep 1; done
+curl -sf "http://$(address $name):8080/status" | grep -q 'Connected</span>'
+ok "the dashboard shows the tunnel as connected"
+
+docker restart $name >/dev/null
+sleep 5
+for _ in $(seq 30); do probe 44.128.0.10 && break; done
+probe 44.128.0.10
+! open_tcp 44.128.0.10 8080 || fail "TCP 8080 is open to the tunnel after a restart"
+ok "everything comes back after a restart, firewall included"
+
+# Updates, from a stand-in for GitHub: a good release, then one whose installer fails.
+publish() { python3 - "$release" "$temp" "$1" "$2" <<'PY'
+import hashlib, json, shutil, sys, tarfile
+from pathlib import Path
+release, temp, tag, breaks = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+folder, site = temp / tag, temp / 'site'
+shutil.copytree(release, folder)
+(folder / 'VERSION').write_text(tag + '\n')
+if breaks:
+    (folder / 'dashboard.py').write_text('raise SystemExit("broken release")\n')
+listing = site / 'repos/dougbram72/wyse-reflector'
+listing.mkdir(parents=True, exist_ok=True)
+name = f'wyse-reflector-{tag}.tar.gz'
+with tarfile.open(site / name, 'w:gz') as archive:
+    archive.add(folder, 'wyse-reflector')
+(site / 'SHA256SUMS').write_text(f'{hashlib.sha256((site / name).read_bytes()).hexdigest()}  {name}\n')
+base = 'http://127.0.0.1:9000/'
+(listing / 'releases').write_text(json.dumps([{'tag_name': tag, 'assets': [
+    {'name': n, 'state': 'uploaded', 'browser_download_url': base + n} for n in (name, 'SHA256SUMS')]}]))
+PY
+docker exec $name rm -rf /root/site
+docker cp -q "$temp/site" $name:/root/site
+}
+update() { docker exec -e WYSE_REFLECTOR_API=http://127.0.0.1:9000 $name wyse-reflector update install; }
+pids() { docker exec $name systemctl show -p MainPID --value wyse-p25reflector wyse-ysfreflector wyse-nxdnreflector; }
+publish v9.0.0 ''
+docker exec -d $name python3 -m http.server 9000 --bind 127.0.0.1 --directory /root/site
+sleep 1
+before=$(pids)
+update
+docker exec $name wyse-reflector status | tee "$temp/status" | grep -q 'Release: v9.0.0'
+! grep -q 'NOT ANSWERING' "$temp/status"
+[ "$before" = "$(pids)" ]
+ok "an update installs without dropping linked stations"
+publish v9.1.0 broken
+docker exec $name pkill -f 'http.server 9000' || true
+docker exec -d $name python3 -m http.server 9000 --bind 127.0.0.1 --directory /root/site
+sleep 1
+! update || fail "the broken release was accepted"
+docker exec $name wyse-reflector status | grep -q 'Release: v9.0.0'
+for _ in $(seq 20); do open_tcp "$(address $name)" 8080 && break; sleep 1; done
+[ "$(curl -s "http://$(address $name):8080/healthz")" = ok ]
+ok "a broken update is rolled back"
+
+start $name-new
+python3 "$here/e2e.py" restore "$(address $name-new)" "$temp/backup.json"
+echo "All device checks passed."
