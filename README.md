@@ -12,7 +12,7 @@ Write the image to a USB stick, install it, and finish in a web browser. A setup
 - **Backup file**: if the device fails, install the image on another one, load the file and carry on
 - **Updates** from this page's releases, with the previous version put back if one fails
 
-> **Early version.** Each build is installed and tested in a virtual PC, but it has not been tried on a real Wyse 3040 yet.
+> **Early version.** Tried on a real Wyse 3040, and every release is also installed and tested in a virtual PC before it is published.
 
 ## Install
 
